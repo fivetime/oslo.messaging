@@ -395,6 +395,7 @@ class MessageHandlingServer(
         self._executor_cls = mgr.driver
 
         self._work_executor = None
+        self._dispatch_sem = None
 
         self._started = False
 
@@ -405,7 +406,18 @@ class MessageHandlingServer(
 
         :param incoming: incoming request.
         """
-        self._work_executor.submit(self._process_incoming, incoming)
+        # Block until a worker is free; prevents unbounded queue growth under
+        # overload and back-pressures the listener poll thread into the
+        # transport.
+        self._dispatch_sem.acquire()
+
+        def _release_and_process(inc):
+            try:
+                self._process_incoming(inc)
+            finally:
+                self._dispatch_sem.release()
+
+        self._work_executor.submit(_release_and_process, incoming)
 
     @abc.abstractmethod
     def _process_incoming(self, incoming):
@@ -450,6 +462,7 @@ class MessageHandlingServer(
             override_pool_size or self.conf.executor_thread_pool_size
         )
         self._work_executor = self._executor_cls(**executor_opts)
+        self._dispatch_sem = threading.Semaphore(executor_opts["max_workers"])
 
         try:
             self.listener = self._create_listener()
