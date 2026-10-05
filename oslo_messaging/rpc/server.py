@@ -138,7 +138,12 @@ from oslo_messaging.rpc import dispatcher as rpc_dispatcher
 from oslo_messaging import server as msg_server
 from oslo_messaging import transport as msg_transport
 
-__all__ = ['get_rpc_server', 'expected_exceptions', 'expose']
+__all__ = [
+    'get_rpc_server',
+    'cleanup_rpc_server',
+    'expected_exceptions',
+    'expose',
+]
 
 LOG = logging.getLogger(__name__)
 
@@ -287,6 +292,34 @@ def get_rpc_server(
         endpoints, serializer, access_policy
     )
     return server_cls(transport, target, dispatcher, executor)
+
+
+def cleanup_rpc_server(transport, target, retry=None):
+    """Remove what the backend keeps for the RPC servers of a target.
+
+    Remove from the messaging backend the resources it created for the RPC
+    servers of ``target.topic`` and, if ``target.server`` is set, for that
+    server, with any messages left in them.
+
+    Use it for a topic that will not be used again, such as one named after a
+    resource that has been deleted, when the backend would otherwise keep
+    them after their servers are gone. Stop the servers first; a server still
+    running creates them again when it reconnects. Do not use it on a topic
+    other servers still share.
+
+    A driver that keeps no such state does nothing.
+
+    :param transport: the messaging transport
+    :type transport: Transport
+    :param target: the topic and, optionally, the server
+    :type target: Target
+    :param retry: an optional default connection retries configuration:
+                  None or -1 means to retry forever.
+                  0 means no retry is attempted.
+                  N means attempt at most N retries.
+    :type retry: int
+    """
+    transport._cleanup_rpc_server(target, retry=retry)
 
 
 P = ParamSpec('P')

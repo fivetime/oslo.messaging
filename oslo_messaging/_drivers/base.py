@@ -590,6 +590,26 @@ class BaseDriver(metaclass=abc.ABCMeta):
         :raises: :py:exc:`MessagingException`, :py:exc:`NotImplementedError`
         """
 
+    def cleanup_listen(self, target, retry=None):
+        """Remove what the backend keeps for the RPC servers of a target.
+
+        Remove the resources listen() created for the servers of
+        *target.topic* and, if *target.server* is set, for that server, with
+        any messages left in them.
+
+        Drivers that keep no such state need not implement it: by default
+        this does nothing.
+
+        :param target: the topic and, optionally, the server
+        :type target: Target
+        :param retry: an optional default connection retries configuration:
+                      None or -1 means to retry forever.
+                      0 means no retry is attempted.
+                      N means attempt at most N retries.
+        :type retry: int
+        :raises: :py:exc:`MessagingException`
+        """
+
     @abc.abstractmethod
     def cleanup(self):
         """Release all resources used by the driver.  This method must block

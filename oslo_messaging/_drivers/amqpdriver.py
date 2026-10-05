@@ -958,6 +958,24 @@ class AMQPDriverBase(base.BaseDriver):
             listener, batch_size, batch_timeout
         )
 
+    def cleanup_listen(self, target, retry=None):
+        # Delete the queues listen() declares: the one the servers of the
+        # topic share, the server's and, when fanout queues are streams, the
+        # topic's fanout stream. RabbitMQ keeps them once their consumers are
+        # gone. An ordinary fanout queue expires on its own
+        # (rabbit_transient_queues_ttl); a stream does not, its x-max-age only
+        # trims its messages.
+        queues = [target.topic]
+        if target.server:
+            queues.append(f'{target.topic}.{target.server}')
+        with self._get_connection(
+            rpc_common.PURPOSE_SEND, retry=retry
+        ) as conn:
+            if getattr(conn, 'rabbit_stream_fanout', False):
+                queues.append(f'{target.topic}_fanout')
+            for name in queues:
+                conn.delete_queue(name, retry=retry)
+
     def listen_for_notifications(
         self, targets_and_priorities, pool, batch_size, batch_timeout
     ):

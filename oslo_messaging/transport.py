@@ -170,6 +170,13 @@ class Transport:
             targets_and_priorities, pool, batch_size, batch_timeout
         )
 
+    def _cleanup_rpc_server(self, target, retry=None):
+        if not target.topic:
+            raise exceptions.InvalidTarget(
+                'A topic is required to clean up RPC servers', target
+            )
+        self._driver.cleanup_listen(target, retry=retry)
+
     def cleanup(self):
         """Release all resources associated with this transport."""
         self._driver.cleanup()
