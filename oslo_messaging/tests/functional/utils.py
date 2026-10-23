@@ -14,6 +14,7 @@
 import abc
 import os
 import queue
+import threading
 import time
 import uuid
 
@@ -23,6 +24,7 @@ from oslo_config import cfg
 import oslo_messaging
 from oslo_messaging._drivers.kafka_driver import kafka_options
 from oslo_messaging.notify import notifier
+from oslo_messaging.tests import EXECUTOR
 from oslo_messaging.tests import utils as test_utils
 
 
@@ -32,20 +34,25 @@ class TestServerEndpoint:
     def __init__(self):
         self.ival = 0
         self.sval = ''
+        # Native-thread executors can run two requests at once.
+        self._lock = threading.Lock()
 
     def add(self, ctxt, increment):
-        self.ival += increment
-        return self.ival
+        with self._lock:
+            self.ival += increment
+            return self.ival
 
     def subtract(self, ctxt, increment):
-        if self.ival < increment:
-            raise ValueError("ival can't go negative!")
-        self.ival -= increment
-        return self.ival
+        with self._lock:
+            if self.ival < increment:
+                raise ValueError("ival can't go negative!")
+            self.ival -= increment
+            return self.ival
 
     def append(self, ctxt, text):
-        self.sval += text
-        return self.sval
+        with self._lock:
+            self.sval += text
+            return self.sval
 
     def long_running_task(self, ctxt, seconds):
         time.sleep(seconds)
@@ -103,7 +110,7 @@ class RpcServerFixture(fixtures.Fixture):
         target,
         endpoint=None,
         ctrl_target=None,
-        executor='eventlet',
+        executor=EXECUTOR,
     ):
         super().__init__()
         self.conf = conf
@@ -337,6 +344,18 @@ class SkipIfNoTransportURL(test_utils.BaseTestCase):
     def setUp(self, conf=cfg.CONF):
         super().setUp(conf=conf)
 
+        # Some transports need settings beyond their URL. The same file
+        # can configure test servers and external fixture processes.
+        config_file = os.environ.get('OSLO_MESSAGING_TEST_CONFIG')
+        if config_file:
+            conf(
+                args=[],
+                project=conf.project,
+                prog=conf.prog,
+                default_config_files=[config_file],
+                default_config_dirs=[],
+            )
+
         self.rpc_url = os.environ.get('RPC_TRANSPORT_URL')
         self.notify_url = os.environ.get('NOTIFY_TRANSPORT_URL')
 
@@ -379,7 +398,7 @@ class NotificationFixture(fixtures.Fixture):
 
     def _get_server(self, transport, targets):
         return oslo_messaging.get_notification_listener(
-            transport.transport, targets, [self], 'eventlet'
+            transport.transport, targets, [self], EXECUTOR
         )
 
     def _start(self):
@@ -447,7 +466,7 @@ class BatchNotificationFixture(NotificationFixture):
             transport.transport,
             targets,
             [self],
-            'eventlet',
+            EXECUTOR,
             batch_timeout=self.batch_timeout,
             batch_size=self.batch_size,
         )

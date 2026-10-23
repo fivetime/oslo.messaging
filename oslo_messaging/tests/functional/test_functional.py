@@ -62,8 +62,12 @@ class CallTestCase(utils.SkipIfNoTransportURL):
         for i in data:
             client.append(text=i)
 
-        for s in group.servers:
-            self.assertGreater(len(s.endpoint.sval), 0)
+        # A topic selects any member, not necessarily each member in a
+        # short sequence. Check delivery, without requiring round robin.
+        # RabbitMQ round-robins a queue's consumers, so each gets some.
+        if self.rpc_url.startswith("rabbit://"):
+            for s in group.servers:
+                self.assertGreater(len(s.endpoint.sval), 0)
         actual = [[c for c in s.endpoint.sval] for s in group.servers]
         self.assertThat(actual, utils.IsValidDistributionOf(data))
 
@@ -106,9 +110,12 @@ class CallTestCase(utils.SkipIfNoTransportURL):
             self.assertEqual(expected, len(s.endpoint.sval))
             self.assertEqual(0, s.endpoint.ival)
 
+        # As in test_server_in_group, a topic need not reach each member.
         actual2 = [[c for c in s.endpoint.sval] for s in group2.servers]
         for s in group2.servers:
-            self.assertGreater(len(s.endpoint.sval), 0)
+            # RabbitMQ round-robins a queue's consumers, so each gets some.
+            if self.rpc_url.startswith("rabbit://"):
+                self.assertGreater(len(s.endpoint.sval), 0)
             self.assertEqual(0, s.endpoint.ival)
         self.assertThat(actual2, utils.IsValidDistributionOf(data2))
 
@@ -163,7 +170,7 @@ class CallTestCase(utils.SkipIfNoTransportURL):
 
     def test_mandatory_call(self):
         if not self.rpc_url.startswith("rabbit://"):
-            self.skipTest("backend does not support call monitoring")
+            self.skipTest("RabbitMQ mandatory routing is transport-specific")
 
         transport = self.useFixture(
             utils.RPCTransportFixture(self.conf, self.rpc_url)
@@ -382,17 +389,22 @@ class CastTestCase(utils.SkipIfNoTransportURL):
         client = group.client(cast=True)
         for i in range(20):
             client.add(increment=1)
-        for i in range(len(group.servers)):
-            # expect each server to get a sync
-            client.sync()
-        group.sync(server="all")
-        total = 0
-        for s in group.servers:
-            ival = s.endpoint.ival
-            self.assertGreater(ival, 0)
-            self.assertLess(ival, 20)
-            total += ival
-        self.assertEqual(20, total)
+        # Topic casts may choose the same server repeatedly. Sending
+        # one sync cast per server does not ensure that each gets one;
+        # a directed sync can also overtake casts on a different queue.
+        # Wait for the operations themselves, with a bounded deadline.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if sum(s.endpoint.ival for s in group.servers) >= 20:
+                break
+            time.sleep(0.01)
+        self.assertEqual(20, sum(s.endpoint.ival for s in group.servers))
+        # RabbitMQ round-robins a queue's consumers, so each gets some.
+        if self.rpc_url.startswith("rabbit://"):
+            for s in group.servers:
+                ival = s.endpoint.ival
+                self.assertGreater(ival, 0)
+                self.assertLess(ival, 20)
 
     def test_fanout(self):
         group = self.useFixture(

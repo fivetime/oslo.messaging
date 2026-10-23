@@ -11,6 +11,16 @@
         RABBITMQ_LOGS: "{{ ansible_user_dir }}/zuul-output/logs/rabbitmq.log"
 
 - job:
+    name: oslo.messaging-tox-py311-func-scenario01-threading
+    parent: oslo.messaging-tox-py311-func-scenario01
+    description: |
+      The RabbitMQ functional scenario, with native threads instead of
+      Eventlet.
+    vars:
+      tox_environment:
+        OSLO_MESSAGING_TEST_EXECUTOR: threading
+
+- job:
     name: oslo.messaging-tox-py311-func-scenario02
     parent: openstack-tox-py311
     vars:
@@ -98,6 +108,8 @@
     check:
       jobs:
         - oslo.messaging-tox-py311-func-scenario01
+        - oslo.messaging-tox-py311-func-scenario01-threading:
+            voting: false
         - oslo.messaging-tox-py311-func-scenario02:
             voting: false
         - oslo.messaging-src-dsvm-full-rabbit
