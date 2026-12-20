@@ -18,7 +18,6 @@ import uuid
 
 import concurrent.futures
 from oslo_config import cfg
-from testtools import matchers
 
 import oslo_messaging
 from oslo_messaging.tests.functional import utils
@@ -64,7 +63,7 @@ class CallTestCase(utils.SkipIfNoTransportURL):
             client.append(text=i)
 
         for s in group.servers:
-            self.assertThat(len(s.endpoint.sval), matchers.GreaterThan(0))
+            self.assertGreater(len(s.endpoint.sval), 0)
         actual = [[c for c in s.endpoint.sval] for s in group.servers]
         self.assertThat(actual, utils.IsValidDistributionOf(data))
 
@@ -109,7 +108,7 @@ class CallTestCase(utils.SkipIfNoTransportURL):
 
         actual2 = [[c for c in s.endpoint.sval] for s in group2.servers]
         for s in group2.servers:
-            self.assertThat(len(s.endpoint.sval), matchers.GreaterThan(0))
+            self.assertGreater(len(s.endpoint.sval), 0)
             self.assertEqual(0, s.endpoint.ival)
         self.assertThat(actual2, utils.IsValidDistributionOf(data2))
 
@@ -123,9 +122,7 @@ class CallTestCase(utils.SkipIfNoTransportURL):
         )
         target = oslo_messaging.Target(topic="no_such_topic")
         c = utils.ClientStub(transport.transport, target, timeout=1)
-        self.assertThat(
-            c.ping, matchers.raises(oslo_messaging.MessagingTimeout)
-        )
+        self.assertRaises(oslo_messaging.MessagingTimeout, c.ping)
 
     def test_exception(self):
         group = self.useFixture(
@@ -392,8 +389,8 @@ class CastTestCase(utils.SkipIfNoTransportURL):
         total = 0
         for s in group.servers:
             ival = s.endpoint.ival
-            self.assertThat(ival, matchers.GreaterThan(0))
-            self.assertThat(ival, matchers.LessThan(20))
+            self.assertGreater(ival, 0)
+            self.assertLess(ival, 20)
             total += ival
         self.assertEqual(20, total)
 
@@ -554,7 +551,7 @@ class NotifyTestCase(utils.SkipIfNoTransportURL):
 
         self.assertThat(events_in, utils.IsValidDistributionOf(events_out))
         for stream in events_in:
-            self.assertThat(len(stream), matchers.GreaterThan(0))
+            self.assertGreater(len(stream), 0)
 
     def test_independent_topics(self):
         get_timeout = 0.5
