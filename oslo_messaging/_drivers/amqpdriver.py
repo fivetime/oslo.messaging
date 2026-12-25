@@ -445,6 +445,7 @@ class AMQPListener(base.PollStyleListener):
         self.incoming = []
         self._shutdown = eventletutils.Event()
         self._shutoff = eventletutils.Event()
+        self._consumers_cancelled = False
         self._obsolete_reply_queues = ObsoleteReplyQueuesCache()
         self._message_operations_handler = MessageOperationsHandler(
             "AMQPListener"
@@ -517,6 +518,17 @@ class AMQPListener(base.PollStyleListener):
         # NOTE(sileht): listener is stopped, just processes remaining messages
         # and operations
         LOG.debug("Listener is stopped")
+        if not self._consumers_cancelled:
+            # NOTE(fivetime): Until its consumers are cancelled the broker
+            # goes on delivering to this connection, and nothing reads it
+            # again before it is closed: the messages wait there instead of
+            # going to another server, and closing the connection may read
+            # and acknowledge them with nobody left to handle them. Cancel
+            # here, in the thread that consumes, so that what is delivered
+            # before the broker's answer joins self.incoming and is returned
+            # below.
+            self._consumers_cancelled = True
+            self.conn.cancel_consumers()
         self._message_operations_handler.process()
         if self.incoming:
             LOG.debug(
@@ -957,6 +969,24 @@ class AMQPDriverBase(base.BaseDriver):
         return base.PollStyleListenerAdapter(
             listener, batch_size, batch_timeout
         )
+
+    def cleanup_listen(self, target, retry=None):
+        # Delete the queues listen() declares: the one the servers of the
+        # topic share, the server's and, when fanout queues are streams, the
+        # topic's fanout stream. RabbitMQ keeps them once their consumers are
+        # gone. An ordinary fanout queue expires on its own
+        # (rabbit_transient_queues_ttl); a stream does not, its x-max-age only
+        # trims its messages.
+        queues = [target.topic]
+        if target.server:
+            queues.append(f'{target.topic}.{target.server}')
+        with self._get_connection(
+            rpc_common.PURPOSE_SEND, retry=retry
+        ) as conn:
+            if getattr(conn, 'rabbit_stream_fanout', False):
+                queues.append(f'{target.topic}_fanout')
+            for name in queues:
+                conn.delete_queue(name, retry=retry)
 
     def listen_for_notifications(
         self, targets_and_priorities, pool, batch_size, batch_timeout

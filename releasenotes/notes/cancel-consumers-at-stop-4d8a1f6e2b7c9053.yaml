@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    An RPC or notification server of the RabbitMQ driver that stops now
+    cancels its consumers, in the thread that consumes. Before, the broker
+    went on delivering to the server until its connection was closed by
+    ``wait()``: those messages waited there instead of going to another
+    server of the topic, and, unless ``use_queue_manager`` or
+    ``rabbit_stream_fanout`` was set, closing the connection read and
+    acknowledged them with nobody left to handle them, so that RPC casts
+    sent while a server stopped were lost.

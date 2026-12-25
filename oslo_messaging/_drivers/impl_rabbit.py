@@ -704,6 +704,15 @@ class Consumer:
         if conn.channel != self._declared_on:
             self.declare(conn)
         try:
+            # NOTE(fivetime): The prefetch count is set here, right before
+            # the consumer is registered, and not only when the connection
+            # switches to a new channel: a channel error, during a declare
+            # as well as here, makes RabbitMQ close the channel and the
+            # amqp library open it again as the same channel object, with
+            # none of the QoS it had. Most queues then deliver without
+            # limit, and a stream queue refuses the consumer altogether
+            # ("consumer prefetch count is not set").
+            conn._set_qos(conn.channel)
             self.queue.consume(
                 callback=self._callback,
                 consumer_tag=str(tag),
@@ -727,6 +736,7 @@ class Consumer:
                 exc.code == 406 and exc.method_name == 'Basic.ack'
             ):
                 self.declare(conn)
+                conn._set_qos(conn.channel)
                 self.queue.consume(
                     callback=self._callback,
                     consumer_tag=str(tag),
@@ -1685,6 +1695,29 @@ class Connection:
     def stop_consuming(self):
         self._consume_loop_stopped = True
 
+    def cancel_consumers(self):
+        """Have the broker stop delivering to the consumers.
+
+        To be called by the thread that consumes, and by no other: the
+        broker's answer is read from the connection, and the deliveries that
+        come before it are handed to the consumers' callbacks as usual.
+        """
+        with self._connection_lock:
+            for consumer, tag in self._consumers.items():
+                if tag in self._new_tags:
+                    # Never registered, or not since the channel was reopened.
+                    continue
+                try:
+                    consumer.cancel(tag)
+                except Exception as exc:
+                    # The broker gives the messages of a channel that broke
+                    # to other consumers itself.
+                    LOG.debug(
+                        'Could not cancel the consumer of %(queue)s: %(exc)s',
+                        {'queue': consumer.queue_name, 'exc': exc},
+                    )
+                    return
+
     def declare_direct_consumer(self, topic, callback):
         """Create a 'direct' queue.
         In nova's use, this is generally a msg_id queue used for
@@ -1793,6 +1826,28 @@ class Connection:
 
         with self._connection_lock:
             self.ensure(method, retry=retry, error_callback=_error_callback)
+
+    def delete_queue(self, queue_name, retry=None):
+        """Delete a queue, discarding any messages left in it."""
+
+        def _error_callback(exc):
+            LOG.error(
+                "Failed to delete queue '%(queue)s': %(err_str)s",
+                {'queue': queue_name, 'err_str': exc},
+            )
+            LOG.debug('Exception', exc_info=exc)
+
+        def _delete():
+            LOG.debug('[%s] Queue.delete: %s', self.connection_id, queue_name)
+            try:
+                self.channel.queue_delete(queue=queue_name)
+            except amqp_ex.NotFound:
+                # Already gone. RabbitMQ answers delete-ok for a missing
+                # queue, but the AMQP 0-9-1 specification has it raise 404.
+                pass
+
+        with self._connection_lock:
+            self.ensure(_delete, retry=retry, error_callback=_error_callback)
 
     def _get_connection_info(self, conn_error=False):
         # Bug #1745166: set 'conn_error' true if this is being called when the

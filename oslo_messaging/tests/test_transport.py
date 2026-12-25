@@ -20,6 +20,7 @@ from stevedore import driver
 import testscenarios
 
 import oslo_messaging
+from oslo_messaging._drivers import base
 from oslo_messaging.tests import utils as test_utils
 from oslo_messaging import transport
 
@@ -355,6 +356,34 @@ class TestTransportMethodArgs(test_utils.BaseTestCase):
         t._listen(self._target, 1, None)
 
         t._driver.listen.assert_called_once_with(self._target, 1, None)
+
+    def test_cleanup_rpc_server(self):
+        t = transport.Transport(_FakeDriver(cfg.CONF))
+
+        t._driver.cleanup_listen = mock.Mock()
+
+        oslo_messaging.cleanup_rpc_server(t, self._target, retry=3)
+
+        t._driver.cleanup_listen.assert_called_once_with(self._target, retry=3)
+
+    def test_cleanup_rpc_server_needs_topic(self):
+        t = transport.Transport(_FakeDriver(cfg.CONF))
+
+        t._driver.cleanup_listen = mock.Mock()
+
+        self.assertRaises(
+            oslo_messaging.InvalidTarget,
+            oslo_messaging.cleanup_rpc_server,
+            t,
+            oslo_messaging.Target(server='server'),
+        )
+        t._driver.cleanup_listen.assert_not_called()
+
+    def test_cleanup_listen_default_is_noop(self):
+        # A driver that keeps no queues does not have to implement it.
+        driver = mock.Mock(spec=base.BaseDriver)
+        self.assertIsNone(base.BaseDriver.cleanup_listen(driver, self._target))
+        self.assertEqual([], driver.mock_calls)
 
 
 class TestTransportUrlCustomisation(test_utils.BaseTestCase):

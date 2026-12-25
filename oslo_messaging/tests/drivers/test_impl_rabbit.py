@@ -130,6 +130,52 @@ class TestRabbitQos(test_utils.BaseTestCase):
         self.connection_with(prefetch=1, purpose=driver_common.PURPOSE_SEND)
         fake_basic_qos.assert_not_called()
 
+    def _consume_with(self, consume_side_effect, declare_side_effect=None):
+        """Consume from a topic, returning the calls made in order."""
+        self.config(rabbit_qos_prefetch_count=1, group="oslo_messaging_rabbit")
+        transport = oslo_messaging.get_rpc_transport(
+            self.conf, 'kombu+memory://'
+        )
+        self.addCleanup(transport.cleanup)
+        calls = mock.Mock()
+        with transport._driver._get_connection(
+            driver_common.PURPOSE_LISTEN
+        ) as conn:
+            with (
+                mock.patch(
+                    'kombu.transport.memory.Channel.basic_qos',
+                    calls.basic_qos,
+                ),
+                mock.patch('kombu.Queue.consume', calls.consume),
+                mock.patch('kombu.Queue.declare', calls.declare),
+            ):
+                calls.consume.side_effect = consume_side_effect
+                calls.declare.side_effect = declare_side_effect
+                conn.declare_topic_consumer(
+                    exchange_name='test',
+                    topic='test',
+                    callback=lambda msg: True,
+                )
+                conn.connection.connection.recoverable_connection_errors = ()
+                conn.connection.connection.recoverable_channel_errors = ()
+                conn.connection.connection.drain_events = mock.Mock()
+                conn.consume()
+        return [c[0] for c in calls.mock_calls]
+
+    def test_qos_sent_before_consume(self):
+        calls = self._consume_with([None])
+        self.assertEqual('basic_qos', calls[calls.index('consume') - 1])
+
+    def test_qos_sent_again_after_channel_error_on_consume(self):
+        # RabbitMQ closes the channel on a channel error and py-amqp opens
+        # it again as the same channel, without the QoS it had. A stream
+        # queue then refuses the consumer: "consumer prefetch count is not
+        # set for stream queue".
+        calls = self._consume_with([amqp_ex.NotFound, None])
+        consumes = [i for i, c in enumerate(calls) if c == 'consume']
+        self.assertEqual(2, len(consumes))
+        self.assertIn('basic_qos', calls[consumes[0] + 1 : consumes[1]])
+
 
 class TestRabbitDriverLoad(test_utils.BaseTestCase):
     scenarios = [
@@ -172,6 +218,49 @@ class TestRabbitDriverLoad(test_utils.BaseTestCase):
             "to conn_pool_min_size: 2",
             str(error),
         )
+
+
+class TestRabbitDeleteServerQueues(test_utils.BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.messaging_conf.transport_url = 'kombu+memory:/'
+        transport = oslo_messaging.get_rpc_transport(self.conf)
+        self.addCleanup(transport.cleanup)
+        self.driver = transport._driver
+        self.conn = mock.Mock()
+        context = mock.MagicMock()
+        context.__enter__.return_value = self.conn
+        self.get_connection = mock.patch.object(
+            self.driver, '_get_connection', return_value=context
+        ).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def _deleted(self):
+        return [call.args[0] for call in self.conn.delete_queue.call_args_list]
+
+    def test_topic_and_server_queues(self):
+        self.conn.rabbit_stream_fanout = False
+        self.driver.cleanup_listen(
+            oslo_messaging.Target(topic='t', server='s'), retry=3
+        )
+        self.get_connection.assert_called_once_with(
+            driver_common.PURPOSE_SEND, retry=3
+        )
+        self.assertEqual(['t', 't.s'], self._deleted())
+        self.conn.delete_queue.assert_called_with('t.s', retry=3)
+
+    def test_topic_only(self):
+        self.conn.rabbit_stream_fanout = False
+        self.driver.cleanup_listen(oslo_messaging.Target(topic='t'))
+        self.assertEqual(['t'], self._deleted())
+
+    def test_fanout_stream(self):
+        # A stream does not expire like a fanout queue: it goes too.
+        self.conn.rabbit_stream_fanout = True
+        self.driver.cleanup_listen(
+            oslo_messaging.Target(topic='t', server='s')
+        )
+        self.assertEqual(['t', 't.s', 't_fanout'], self._deleted())
 
 
 class TestRabbitDriverLoadSSL(test_utils.BaseTestCase):
@@ -740,6 +829,99 @@ class TestRabbitConsume(test_utils.BaseTestCase):
                 mock_hb.assert_called()
 
 
+class TestRabbitDeleteRPCServerQueues(test_utils.BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.transport = oslo_messaging.get_rpc_transport(
+            self.conf, 'kombu+memory://'
+        )
+        self.addCleanup(self.transport.cleanup)
+        # The memory transport keeps its queues for the whole process, so
+        # give each test a topic of its own.
+        self.topic = self.id().rsplit('.', 1)[-1]
+
+    def _queues(self):
+        names = {
+            self.topic,
+            f'{self.topic}.server',
+            f'{self.topic}.other',
+        }
+        with self.transport._driver._get_connection(
+            driver_common.PURPOSE_SEND
+        ) as conn:
+            channel = conn.connection.channel
+            return {name for name in names if channel._has_queue(name)}
+
+    def _listen(self, server):
+        target = oslo_messaging.Target(topic=self.topic, server=server)
+        self.transport._driver.listen(target, None, None)
+
+    def test_delete_topic_and_server_queues(self):
+        self._listen('server')
+        self._listen('other')
+        self.assertEqual(
+            {self.topic, f'{self.topic}.server', f'{self.topic}.other'},
+            self._queues(),
+        )
+
+        oslo_messaging.cleanup_rpc_server(
+            self.transport, oslo_messaging.Target(topic=self.topic)
+        )
+
+        self.assertEqual(
+            {f'{self.topic}.server', f'{self.topic}.other'}, self._queues()
+        )
+
+        oslo_messaging.cleanup_rpc_server(
+            self.transport,
+            oslo_messaging.Target(topic=self.topic, server='server'),
+        )
+
+        # The other server's queue is not this target's.
+        self.assertEqual({f'{self.topic}.other'}, self._queues())
+
+    def test_delete_topic_queue_only(self):
+        self._listen('server')
+        self.assertEqual({self.topic, f'{self.topic}.server'}, self._queues())
+
+        oslo_messaging.cleanup_rpc_server(
+            self.transport, oslo_messaging.Target(topic=self.topic)
+        )
+
+        self.assertEqual({f'{self.topic}.server'}, self._queues())
+
+    def test_delete_repeated_queues(self):
+        target = oslo_messaging.Target(topic=self.topic, server='server')
+        self._listen('server')
+        self.assertEqual({self.topic, f'{self.topic}.server'}, self._queues())
+
+        oslo_messaging.cleanup_rpc_server(self.transport, target)
+        self.assertEqual(set(), self._queues())
+
+        oslo_messaging.cleanup_rpc_server(self.transport, target)
+        self.assertEqual(set(), self._queues())
+
+    def test_delete_never_declared_queues(self):
+        target = oslo_messaging.Target(topic=self.topic, server='server')
+
+        oslo_messaging.cleanup_rpc_server(self.transport, target)
+        self.assertEqual(set(), self._queues())
+
+    def test_delete_queue_not_found(self):
+        with (
+            self.transport._driver._get_connection(
+                driver_common.PURPOSE_SEND
+            ) as conn,
+            mock.patch.object(
+                conn.connection.channel,
+                'queue_delete',
+                side_effect=amqp_ex.NotFound('NOT_FOUND - no queue'),
+            ) as queue_delete,
+        ):
+            conn.delete_queue(f'{self.topic}.server')
+        queue_delete.assert_called_once_with(queue=f'{self.topic}.server')
+
+
 class TestRabbitTransportURL(test_utils.BaseTestCase):
     scenarios = [
         (
@@ -1001,6 +1183,57 @@ class TestPollAsync(test_utils.BaseTestCase):
         listener = driver.listen(target, None, None)._poll_style_listener
         received = listener.poll(timeout=0.050)
         self.assertEqual([], received)
+
+
+class TestRabbitCancelConsumers(test_utils.BaseTestCase):
+    def _listener(self, consuming=True):
+        transport = oslo_messaging.get_rpc_transport(
+            self.conf, 'kombu+memory:////'
+        )
+        self.addCleanup(transport.cleanup)
+        target = oslo_messaging.Target(topic=self.id(), server='server')
+        listener = transport._driver.listen(target, None, None)
+        listener = listener._poll_style_listener
+        if consuming:
+            self.assertEqual([], listener.poll(timeout=0.05))
+        return listener
+
+    def test_stopped_listener_cancels_its_consumers_once(self):
+        listener = self._listener()
+        listener._shutdown.set()
+        with mock.patch.object(rabbit_driver.Consumer, 'cancel') as cancel:
+            self.assertEqual([], listener.poll())
+            self.assertEqual([], listener.poll())
+        self.assertEqual(len(listener.conn._consumers), cancel.call_count)
+        self.assertTrue(listener._shutoff.is_set())
+
+    def test_delivered_before_the_answer_is_returned(self):
+        listener = self._listener()
+        listener._shutdown.set()
+        with mock.patch.object(
+            rabbit_driver.Consumer,
+            'cancel',
+            side_effect=lambda tag: listener.incoming.append(mock.Mock()),
+        ) as cancel:
+            delivered = []
+            while not listener._shutoff.is_set():
+                delivered.extend(listener.poll())
+        self.assertEqual(len(listener.conn._consumers), len(delivered))
+        self.assertEqual(len(delivered), cancel.call_count)
+
+    def test_consumers_never_registered_are_not_cancelled(self):
+        listener = self._listener(consuming=False)
+        with mock.patch.object(rabbit_driver.Consumer, 'cancel') as cancel:
+            listener.conn.cancel_consumers()
+        cancel.assert_not_called()
+
+    def test_cancel_on_a_broken_channel_is_given_up(self):
+        listener = self._listener()
+        with mock.patch.object(
+            rabbit_driver.Consumer, 'cancel', side_effect=OSError
+        ) as cancel:
+            listener.conn.cancel_consumers()
+        cancel.assert_called_once()
 
 
 class TestRacyWaitForReply(test_utils.BaseTestCase):
