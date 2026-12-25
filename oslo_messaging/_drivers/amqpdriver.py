@@ -445,6 +445,7 @@ class AMQPListener(base.PollStyleListener):
         self.incoming = []
         self._shutdown = eventletutils.Event()
         self._shutoff = eventletutils.Event()
+        self._consumers_cancelled = False
         self._obsolete_reply_queues = ObsoleteReplyQueuesCache()
         self._message_operations_handler = MessageOperationsHandler(
             "AMQPListener"
@@ -517,6 +518,17 @@ class AMQPListener(base.PollStyleListener):
         # NOTE(sileht): listener is stopped, just processes remaining messages
         # and operations
         LOG.debug("Listener is stopped")
+        if not self._consumers_cancelled:
+            # NOTE(fivetime): Until its consumers are cancelled the broker
+            # goes on delivering to this connection, and nothing reads it
+            # again before it is closed: the messages wait there instead of
+            # going to another server, and closing the connection may read
+            # and acknowledge them with nobody left to handle them. Cancel
+            # here, in the thread that consumes, so that what is delivered
+            # before the broker's answer joins self.incoming and is returned
+            # below.
+            self._consumers_cancelled = True
+            self.conn.cancel_consumers()
         self._message_operations_handler.process()
         if self.incoming:
             LOG.debug(

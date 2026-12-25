@@ -1185,6 +1185,57 @@ class TestPollAsync(test_utils.BaseTestCase):
         self.assertEqual([], received)
 
 
+class TestRabbitCancelConsumers(test_utils.BaseTestCase):
+    def _listener(self, consuming=True):
+        transport = oslo_messaging.get_rpc_transport(
+            self.conf, 'kombu+memory:////'
+        )
+        self.addCleanup(transport.cleanup)
+        target = oslo_messaging.Target(topic=self.id(), server='server')
+        listener = transport._driver.listen(target, None, None)
+        listener = listener._poll_style_listener
+        if consuming:
+            self.assertEqual([], listener.poll(timeout=0.05))
+        return listener
+
+    def test_stopped_listener_cancels_its_consumers_once(self):
+        listener = self._listener()
+        listener._shutdown.set()
+        with mock.patch.object(rabbit_driver.Consumer, 'cancel') as cancel:
+            self.assertEqual([], listener.poll())
+            self.assertEqual([], listener.poll())
+        self.assertEqual(len(listener.conn._consumers), cancel.call_count)
+        self.assertTrue(listener._shutoff.is_set())
+
+    def test_delivered_before_the_answer_is_returned(self):
+        listener = self._listener()
+        listener._shutdown.set()
+        with mock.patch.object(
+            rabbit_driver.Consumer,
+            'cancel',
+            side_effect=lambda tag: listener.incoming.append(mock.Mock()),
+        ) as cancel:
+            delivered = []
+            while not listener._shutoff.is_set():
+                delivered.extend(listener.poll())
+        self.assertEqual(len(listener.conn._consumers), len(delivered))
+        self.assertEqual(len(delivered), cancel.call_count)
+
+    def test_consumers_never_registered_are_not_cancelled(self):
+        listener = self._listener(consuming=False)
+        with mock.patch.object(rabbit_driver.Consumer, 'cancel') as cancel:
+            listener.conn.cancel_consumers()
+        cancel.assert_not_called()
+
+    def test_cancel_on_a_broken_channel_is_given_up(self):
+        listener = self._listener()
+        with mock.patch.object(
+            rabbit_driver.Consumer, 'cancel', side_effect=OSError
+        ) as cancel:
+            listener.conn.cancel_consumers()
+        cancel.assert_called_once()
+
+
 class TestRacyWaitForReply(test_utils.BaseTestCase):
     def test_send_receive(self):
         transport = oslo_messaging.get_rpc_transport(

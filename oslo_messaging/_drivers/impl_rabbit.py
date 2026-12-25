@@ -1695,6 +1695,29 @@ class Connection:
     def stop_consuming(self):
         self._consume_loop_stopped = True
 
+    def cancel_consumers(self):
+        """Have the broker stop delivering to the consumers.
+
+        To be called by the thread that consumes, and by no other: the
+        broker's answer is read from the connection, and the deliveries that
+        come before it are handed to the consumers' callbacks as usual.
+        """
+        with self._connection_lock:
+            for consumer, tag in self._consumers.items():
+                if tag in self._new_tags:
+                    # Never registered, or not since the channel was reopened.
+                    continue
+                try:
+                    consumer.cancel(tag)
+                except Exception as exc:
+                    # The broker gives the messages of a channel that broke
+                    # to other consumers itself.
+                    LOG.debug(
+                        'Could not cancel the consumer of %(queue)s: %(exc)s',
+                        {'queue': consumer.queue_name, 'exc': exc},
+                    )
+                    return
+
     def declare_direct_consumer(self, topic, callback):
         """Create a 'direct' queue.
         In nova's use, this is generally a msg_id queue used for
