@@ -1096,6 +1096,7 @@ class TestOnIncomingBackpressure(test_utils.BaseTestCase):
 
         class HoldingExecutor:
             """Accepts submitted work but never runs it autonomously."""
+
             def __init__(self, max_workers=1, **kwargs):
                 pass
 
@@ -1109,6 +1110,8 @@ class TestOnIncomingBackpressure(test_utils.BaseTestCase):
                     fn(*args, **kwargs)
 
         class Impl(oslo_messaging.MessageHandlingServer):
+            _bound_backlog = True
+
             def _create_listener(self):
                 return mock.Mock()
 
@@ -1147,6 +1150,58 @@ class TestOnIncomingBackpressure(test_utils.BaseTestCase):
         fn(*args, **kwargs)
         self.assertTrue(admitted.wait(timeout=5))
         t.join(timeout=5)
+
+
+class TestBacklogOfServers(test_utils.BaseTestCase):
+    """Which servers stop reading while all their workers are busy."""
+
+    def _admitted(self, server):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        server._process_incoming = lambda incoming: release.wait(10)
+        server._create_listener = mock.Mock()
+        server.start(override_pool_size=1)
+        admitted = threading.Event()
+
+        def submit():
+            for i in range(3):
+                server._on_incoming([i])
+            admitted.set()
+
+        t = threading.Thread(target=submit, daemon=True)
+        t.start()
+        in_time = admitted.wait(timeout=0.5)
+        release.set()
+        self.assertTrue(admitted.wait(timeout=5))
+        t.join(timeout=5)
+        server.stop()
+        server.wait()
+        return in_time
+
+    def test_rpc_server_goes_on(self):
+        # The thread that reads from RabbitMQ also answers its heartbeats.
+        transport = oslo_messaging.get_rpc_transport(self.conf, url='fake:')
+        target = oslo_messaging.Target(topic='t', server='s')
+        self.assertTrue(
+            self._admitted(
+                oslo_messaging.get_rpc_server(
+                    transport, target, [], executor='threading'
+                )
+            )
+        )
+
+    def test_notification_listener_waits(self):
+        transport = oslo_messaging.get_notification_transport(
+            self.conf, url='fake:'
+        )
+        targets = [oslo_messaging.Target(topic='t')]
+        self.assertFalse(
+            self._admitted(
+                oslo_messaging.get_notification_listener(
+                    transport, targets, [mock.Mock()], executor='threading'
+                )
+            )
+        )
 
 
 class TestRPCExposeDecorator(test_utils.BaseTestCase):

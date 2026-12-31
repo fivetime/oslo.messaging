@@ -212,6 +212,9 @@ def _listen_notification():
 
 
 class NotificationServerBase(msg_server.MessageHandlingServer):
+    # A new consumer group of Kafka starts with everything the topic retains.
+    _bound_backlog = True
+
     def __init__(
         self,
         transport,

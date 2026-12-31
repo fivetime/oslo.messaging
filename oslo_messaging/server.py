@@ -323,6 +323,11 @@ class MessageHandlingServer(
     new tasks.
     """
 
+    # Whether to stop reading while all workers are busy. Not for RPC servers:
+    # the thread that reads from RabbitMQ also sends the heartbeats of its
+    # connection, and the broker closes it if they stop.
+    _bound_backlog = False
+
     @debtcollector.removals.removed_kwarg(
         'executor',
         message="the eventlet executor is now deprecated. Threading "
@@ -406,6 +411,10 @@ class MessageHandlingServer(
 
         :param incoming: incoming request.
         """
+        if not self._bound_backlog:
+            self._work_executor.submit(self._process_incoming, incoming)
+            return
+
         # Block until a worker is free; prevents unbounded queue growth under
         # overload and back-pressures the listener poll thread into the
         # transport.
