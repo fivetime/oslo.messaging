@@ -1,0 +1,9 @@
+---
+fixes:
+  - |
+    The Kafka driver no longer loses notifications when it fails to commit
+    their offsets, for example while the consumer group moves to another
+    coordinator. It dropped the messages it had just fetched, and the consumer
+    did not fetch them again. It now delivers them and logs a warning. If the
+    partition moves to another consumer before the next commit, the messages
+    are delivered twice.

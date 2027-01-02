@@ -176,7 +176,12 @@ class ConsumerConnection(Connection):
             )
 
     def _poll_messages(self, timeout):
-        """Consume messages, callbacks and return list of messages"""
+        """Consume messages, callbacks and return list of messages
+
+        :returns: the messages, and the error if their offsets could not be
+                  committed. The caller logs it: logging in here, under
+                  tpool.execute, may deadlock.
+        """
         msglist = self.consumer.consume(self.max_poll_records, timeout)
 
         if (len(self.assignment_dict) == 0) or (len(msglist) == 0):
@@ -196,10 +201,18 @@ class ConsumerConnection(Connection):
             else:
                 messages.append(message.value())
 
+        commit_error = None
         if not self.use_auto_commit:
-            self.consumer.commit(asynchronous=False)
+            try:
+                self.consumer.commit(asynchronous=False)
+            except KafkaException as exc:
+                # The consumer's position is already past these messages, so
+                # it does not fetch them again: dropping them here loses them.
+                # The next commit covers their offsets. If the partition moves
+                # to another consumer before that, it delivers them twice.
+                commit_error = exc
 
-        return messages
+        return messages, commit_error
 
     def consume(self, timeout=None):
         """Receive messages.
@@ -224,8 +237,19 @@ class ConsumerConnection(Connection):
                 return
             try:
                 if eventletutils.is_monkey_patched('thread'):
-                    return tpool.execute(self._poll_messages, poll_timeout)
-                return self._poll_messages(poll_timeout)
+                    messages, commit_error = tpool.execute(
+                        self._poll_messages, poll_timeout
+                    )
+                else:
+                    messages, commit_error = self._poll_messages(poll_timeout)
+                if commit_error is not None:
+                    LOG.warning(
+                        "Failed to commit the offsets of %d messages, "
+                        "delivering them anyway: %s",
+                        len(messages),
+                        commit_error,
+                    )
+                return messages
             except ConsumerTimeout as exc:
                 poll_timeout = timer.check_return(
                     _raise_timeout, exc, maximum=self.consumer_timeout
