@@ -300,3 +300,68 @@ class TestKafkaListener(test_utils.BaseTestCase):
         self.assertEqual(1, len(incoming))
         self.assertEqual({'user': 'test'}, incoming[0].ctxt)
         self.assertEqual({'value': 42}, incoming[0].message)
+
+
+class TestKafkaConsumerCommit(test_utils.BaseTestCase):
+    """What a failed offset commit does to the messages already fetched."""
+
+    def setUp(self):
+        super().setUp()
+        self._require_library('confluent_kafka')
+        self.messaging_conf.transport_url = 'kafka://localhost:9092//'
+        transport = oslo_messaging.get_notification_transport(self.conf)
+        self.conn = kafka_driver.ConsumerConnection(
+            self.conf, transport._driver._url
+        )
+        self.conn.consumer = mock.Mock()
+        self.conn.on_assign(
+            self.conn.consumer,
+            [kafka_driver.confluent_kafka.TopicPartition('topic', 0)],
+        )
+
+    @staticmethod
+    def _message(value):
+        message = mock.Mock()
+        message.topic.return_value = 'topic'
+        message.partition.return_value = 0
+        message.value.return_value = value
+        return message
+
+    @staticmethod
+    def _not_coordinator():
+        return kafka_driver.KafkaException(
+            kafka_driver.confluent_kafka.KafkaError(
+                kafka_driver.confluent_kafka.KafkaError.NOT_COORDINATOR
+            )
+        )
+
+    def test_messages_survive_a_failed_commit(self):
+        # The consumer has moved past these messages and will not fetch them
+        # again, so this is the only chance to deliver them.
+        self.conn.consumer.consume.return_value = [
+            self._message(b'one'),
+            self._message(b'two'),
+        ]
+        self.conn.consumer.commit.side_effect = self._not_coordinator()
+
+        self.assertEqual([b'one', b'two'], self.conn.consume(timeout=1))
+
+    def test_failed_commit_is_logged(self):
+        self.conn.consumer.consume.return_value = [self._message(b'one')]
+        self.conn.consumer.commit.side_effect = self._not_coordinator()
+
+        with mock.patch.object(kafka_driver.LOG, 'warning') as warning:
+            self.conn.consume(timeout=1)
+
+        warning.assert_called_once()
+
+    def test_next_poll_commits_again(self):
+        self.conn.consumer.consume.side_effect = [
+            [self._message(b'one')],
+            [self._message(b'two')],
+        ]
+        self.conn.consumer.commit.side_effect = [self._not_coordinator(), None]
+
+        self.assertEqual([b'one'], self.conn.consume(timeout=1))
+        self.assertEqual([b'two'], self.conn.consume(timeout=1))
+        self.assertEqual(2, self.conn.consumer.commit.call_count)
