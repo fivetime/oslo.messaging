@@ -301,6 +301,45 @@ class TestKafkaListener(test_utils.BaseTestCase):
         self.assertEqual({'user': 'test'}, incoming[0].ctxt)
         self.assertEqual({'value': 42}, incoming[0].message)
 
+    @staticmethod
+    def _messages(*values):
+        return [
+            jsonutils.dumps(kafka_driver.pack_message({}, {'value': value}))
+            for value in values
+        ]
+
+    def test_delivers_fetched_messages_after_stop(self):
+        conn = mock.Mock()
+        conn.consume.return_value = self._messages(1, 2, 3)
+        listener = kafka_driver.KafkaListener(conn)
+        first = listener.poll(timeout=0, batch_size=1)
+
+        listener.stop()
+        rest = []
+        while incoming := listener.poll(timeout=0, batch_size=1):
+            rest.extend(incoming)
+
+        self.assertEqual({'value': 1}, first[0].message)
+        self.assertEqual(
+            [{'value': 2}, {'value': 3}], [m.message for m in rest]
+        )
+        conn.consume.assert_called_once()
+
+    def test_delivers_messages_fetched_while_stopping(self):
+        conn = mock.Mock()
+        listener = kafka_driver.KafkaListener(conn)
+
+        def consume(timeout):
+            listener.stop()
+            return self._messages(1)
+
+        conn.consume.side_effect = consume
+
+        incoming = listener.poll(timeout=0, batch_size=1)
+
+        self.assertEqual([{'value': 1}], [m.message for m in incoming])
+        self.assertIsNone(listener.poll(timeout=0, batch_size=1) or None)
+
 
 class TestKafkaConsumerCommit(test_utils.BaseTestCase):
     """What a failed offset commit does to the messages already fetched."""
