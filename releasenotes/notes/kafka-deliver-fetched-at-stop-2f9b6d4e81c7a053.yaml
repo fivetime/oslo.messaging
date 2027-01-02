@@ -1,0 +1,6 @@
+---
+fixes:
+  - |
+    A Kafka listener that stops now delivers the messages it has already
+    fetched. Their offsets were committed, but the listener dropped them, so
+    each restart of a service could lose notifications.

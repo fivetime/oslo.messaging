@@ -410,9 +410,13 @@ class KafkaListener(base.PollStyleListener):
 
     @base.batch_poll_helper
     def poll(self, timeout=None):
-        while not self._stopped.is_set():
+        while True:
+            # Their offsets are committed, so after stop() too: nobody else
+            # gets these messages.
             if self.incoming_queue:
                 return self.incoming_queue.pop(0)
+            if self._stopped.is_set():
+                return None
             try:
                 messages = self.conn.consume(timeout=timeout) or []
                 for message in messages:
